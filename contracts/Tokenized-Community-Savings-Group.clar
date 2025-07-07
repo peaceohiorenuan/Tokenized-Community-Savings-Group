@@ -19,6 +19,14 @@
 (define-data-var rosca-active bool false)
 (define-data-var round-pool uint u0)
 
+(define-constant ERR_VOTING_NOT_ACTIVE (err u111))
+(define-constant ERR_ALREADY_VOTED (err u112))
+(define-constant ERR_INVALID_VOTE_RECIPIENT (err u113))
+(define-constant ERR_VOTING_STILL_ACTIVE (err u114))
+
+(define-data-var voting-active bool false)
+(define-data-var voting-round uint u0)
+
 (define-map members principal 
   {
     member-id: uint,
@@ -219,4 +227,119 @@
 
 (define-read-only (get-contract-balance)
   (stx-get-balance (as-contract tx-sender))
+)
+
+(define-map round-votes 
+  { round: uint, voter: principal }
+  { recipient: principal, timestamp: uint }
+)
+
+(define-map vote-tally
+  { round: uint, recipient: principal }
+  { votes: uint }
+)
+
+(define-public (start-voting)
+  (let ((round (var-get current-round)))
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_NOT_AUTHORIZED)
+    (asserts! (var-get rosca-active) ERR_ROSCA_NOT_ACTIVE)
+    (asserts! (not (var-get voting-active)) ERR_VOTING_NOT_ACTIVE)
+    (asserts! (is-round-complete round) ERR_ROUND_NOT_COMPLETE)
+    (var-set voting-active true)
+    (var-set voting-round round)
+    (ok true)
+  )
+)
+
+(define-public (vote-for-recipient (recipient principal))
+  (let 
+    (
+      (round (var-get voting-round))
+      (member-data (unwrap! (map-get? members tx-sender) ERR_NOT_MEMBER))
+      (recipient-data (unwrap! (map-get? members recipient) ERR_INVALID_VOTE_RECIPIENT))
+      (current-votes (default-to u0 (get votes (map-get? vote-tally { round: round, recipient: recipient }))))
+    )
+    (asserts! (var-get voting-active) ERR_VOTING_NOT_ACTIVE)
+    (asserts! (get active member-data) ERR_NOT_MEMBER)
+    (asserts! (get active recipient-data) ERR_INVALID_VOTE_RECIPIENT)
+    (asserts! (not (get has-received recipient-data)) ERR_INVALID_VOTE_RECIPIENT)
+    (asserts! (is-none (map-get? round-votes { round: round, voter: tx-sender })) ERR_ALREADY_VOTED)
+    (map-set round-votes 
+      { round: round, voter: tx-sender }
+      { recipient: recipient, timestamp: stacks-block-height }
+    )
+    (map-set vote-tally
+      { round: round, recipient: recipient }
+      { votes: (+ current-votes u1) }
+    )
+    (ok true)
+  )
+)
+
+(define-public (finalize-votes)
+  (let 
+    (
+      (round (var-get voting-round))
+      (vote-result (get-vote-winner round))
+      (winner (unwrap! (get winner vote-result) ERR_INVALID_RECIPIENT))
+      (pool-amount (var-get round-pool))
+    )
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_NOT_AUTHORIZED)
+    (asserts! (var-get voting-active) ERR_VOTING_NOT_ACTIVE)
+    (asserts! (> pool-amount u0) ERR_INSUFFICIENT_BALANCE)
+    (try! (as-contract (stx-transfer? pool-amount tx-sender winner)))
+    (map-set members winner 
+      (merge (unwrap-panic (map-get? members winner)) { 
+        has-received: true, 
+        round-received: round 
+      })
+    )
+    (map-set round-recipients round winner)
+    (var-set round-pool u0)
+    (var-set current-round (+ round u1))
+    (var-set voting-active false)
+    (ok true)
+  )
+)
+
+(define-read-only (get-vote-winner (round uint))
+  (fold find-max-votes (list 
+    u1 u2 u3 u4 u5 u6 u7 u8 u9 u10 
+    u11 u12 u13 u14 u15 u16 u17 u18 u19 u20
+  ) { round: round, max-votes: u0, winner: none })
+)
+
+(define-private (find-max-votes (member-id uint) (data { round: uint, max-votes: uint, winner: (optional principal) }))
+  (let 
+    (
+      (member-principal (map-get? member-queue member-id))
+      (round (get round data))
+      (current-max (get max-votes data))
+    )
+    (match member-principal
+      member 
+        (let ((votes (default-to u0 (get votes (map-get? vote-tally { round: round, recipient: member })))))
+          (if (> votes current-max)
+            { round: round, max-votes: votes, winner: (some member) }
+            data
+          )
+        )
+      data
+    )
+  )
+)
+
+(define-read-only (get-voting-status)
+  {
+    voting-active: (var-get voting-active),
+    voting-round: (var-get voting-round)
+  }
+)
+
+(define-read-only (get-member-vote (round uint) (voter principal))
+  (map-get? round-votes { round: round, voter: voter })
+)
+
+(define-read-only (get-vote-count (round uint) (recipient principal))
+  (default-to u0 (get votes (map-get? vote-tally { round: round, recipient: recipient })))
 )
