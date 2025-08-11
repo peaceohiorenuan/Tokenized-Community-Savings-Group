@@ -11,6 +11,11 @@
 (define-constant ERR_ROSCA_NOT_ACTIVE (err u109))
 (define-constant ERR_MAX_MEMBERS_REACHED (err u110))
 
+(define-constant CREDIT_SCORE_PRECISION u100)
+(define-constant MAX_CREDIT_SCORE u1000)
+(define-constant MIN_CREDIT_SCORE u0)
+
+
 (define-data-var rosca-id uint u0)
 (define-data-var contribution-amount uint u0)
 (define-data-var max-members uint u0)
@@ -342,4 +347,95 @@
 
 (define-read-only (get-vote-count (round uint) (recipient principal))
   (default-to u0 (get votes (map-get? vote-tally { round: round, recipient: recipient })))
+)
+
+(define-map member-credit-history principal 
+  {
+    total-roscas: uint,
+    completed-roscas: uint,
+    on-time-contributions: uint,
+    total-contributions-due: uint,
+    votes-cast: uint,
+    votes-eligible: uint,
+    current-score: uint
+  }
+)
+
+(define-private (update-member-credit-score (member principal))
+  (let 
+    (
+      (credit-data (default-to 
+        { 
+          total-roscas: u0, 
+          completed-roscas: u0, 
+          on-time-contributions: u0, 
+          total-contributions-due: u0, 
+          votes-cast: u0, 
+          votes-eligible: u0, 
+          current-score: u500 
+        } 
+        (map-get? member-credit-history member)
+      ))
+      (contribution-rate (if (> (get total-contributions-due credit-data) u0)
+        (/ (* (get on-time-contributions credit-data) CREDIT_SCORE_PRECISION) (get total-contributions-due credit-data))
+        CREDIT_SCORE_PRECISION))
+      (voting-rate (if (> (get votes-eligible credit-data) u0)
+        (/ (* (get votes-cast credit-data) CREDIT_SCORE_PRECISION) (get votes-eligible credit-data))
+        CREDIT_SCORE_PRECISION))
+      (completion-rate (if (> (get total-roscas credit-data) u0)
+        (/ (* (get completed-roscas credit-data) CREDIT_SCORE_PRECISION) (get total-roscas credit-data))
+        CREDIT_SCORE_PRECISION))
+      (weighted-score (/ (+ (* contribution-rate u5) (* voting-rate u3) (* completion-rate u2)) u10))
+      (final-score (/ (* weighted-score MAX_CREDIT_SCORE) CREDIT_SCORE_PRECISION))
+    )
+    (map-set member-credit-history member 
+      (merge credit-data { current-score: final-score })
+    )
+  )
+)
+
+(define-public (record-contribution-credit (member principal))
+  (let 
+    (
+      (credit-data (default-to 
+        { 
+          total-roscas: u0, 
+          completed-roscas: u0, 
+          on-time-contributions: u0, 
+          total-contributions-due: u0, 
+          votes-cast: u0, 
+          votes-eligible: u0, 
+          current-score: u500 
+        } 
+        (map-get? member-credit-history member)
+      ))
+    )
+    (map-set member-credit-history member 
+      (merge credit-data { 
+        on-time-contributions: (+ (get on-time-contributions credit-data) u1),
+        total-contributions-due: (+ (get total-contributions-due credit-data) u1)
+      })
+    )
+    (update-member-credit-score member)
+    (ok true)
+  )
+)
+
+(define-read-only (get-member-credit-score (member principal))
+  (get current-score (default-to 
+    { 
+      total-roscas: u0, 
+      completed-roscas: u0, 
+      on-time-contributions: u0, 
+      total-contributions-due: u0, 
+      votes-cast: u0, 
+      votes-eligible: u0, 
+      current-score: u500 
+    } 
+    (map-get? member-credit-history member)
+  ))
+)
+
+(define-read-only (get-member-credit-details (member principal))
+  (map-get? member-credit-history member)
 )
