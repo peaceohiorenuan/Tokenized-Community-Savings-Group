@@ -11,10 +11,17 @@
 (define-constant ERR_ROSCA_NOT_ACTIVE (err u109))
 (define-constant ERR_MAX_MEMBERS_REACHED (err u110))
 
+
 (define-constant CREDIT_SCORE_PRECISION u100)
 (define-constant MAX_CREDIT_SCORE u1000)
 (define-constant MIN_CREDIT_SCORE u0)
 
+(define-constant ERR_PENALTY_ALREADY_SET (err u115))
+(define-constant ERR_INVALID_PENALTY_RATE (err u116))
+
+(define-data-var penalty-rate uint u10)
+(define-data-var round-deadline uint u0)
+(define-data-var penalty-pool uint u0)
 
 (define-data-var rosca-id uint u0)
 (define-data-var contribution-amount uint u0)
@@ -438,4 +445,147 @@
 
 (define-read-only (get-member-credit-details (member principal))
   (map-get? member-credit-history member)
+)
+
+
+(define-map round-deadlines uint uint)
+(define-map member-penalties 
+  { round: uint, member: principal }
+  { penalty-amount: uint, contribution-block: uint }
+)
+
+(define-public (set-penalty-system (penalty-percent uint) (blocks-per-round uint))
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_NOT_AUTHORIZED)
+    (asserts! (<= penalty-percent u50) ERR_INVALID_PENALTY_RATE)
+    (asserts! (and (> blocks-per-round u0) (<= blocks-per-round u1000)) ERR_INVALID_PENALTY_RATE)
+    (var-set penalty-rate penalty-percent)
+    (var-set round-deadline blocks-per-round)
+    (ok true)
+  )
+)
+
+(define-public (contribute-with-penalty-check)
+  (let 
+    (
+      (member-data (unwrap! (map-get? members tx-sender) ERR_NOT_MEMBER))
+      (round (var-get current-round))
+      (amount (var-get contribution-amount))
+      (current-pool (var-get round-pool))
+      (deadline (default-to u0 (map-get? round-deadlines round)))
+      (current-block stacks-block-height)
+      (penalty-percent (var-get penalty-rate))
+    )
+    (asserts! (var-get rosca-active) ERR_ROSCA_NOT_ACTIVE)
+    (asserts! (get active member-data) ERR_NOT_MEMBER)
+    (asserts! (> amount u0) ERR_INVALID_AMOUNT)
+    (asserts! (is-none (map-get? round-contributions { round: round, member: tx-sender })) ERR_ALREADY_CONTRIBUTED)
+    (if (is-eq deadline u0)
+      (map-set round-deadlines round (+ current-block (var-get round-deadline)))
+      true
+    )
+    (let 
+      (
+        (is-late (> current-block (default-to u0 (map-get? round-deadlines round))))
+        (penalty-amount (if is-late (/ (* amount penalty-percent) u100) u0))
+        (net-contribution (- amount penalty-amount))
+      )
+      (try! (stx-transfer? amount tx-sender (as-contract tx-sender)))
+      (map-set round-contributions 
+        { round: round, member: tx-sender }
+        { contributed: true, amount: net-contribution }
+      )
+      (map-set members tx-sender 
+        (merge member-data { total-contributed: (+ (get total-contributed member-data) net-contribution) })
+      )
+      (if (> penalty-amount u0)
+        (begin
+          (map-set member-penalties
+            { round: round, member: tx-sender }
+            { penalty-amount: penalty-amount, contribution-block: current-block }
+          )
+          (var-set penalty-pool (+ (var-get penalty-pool) penalty-amount))
+        )
+        true
+      )
+      (var-set round-pool (+ current-pool net-contribution))
+      (ok true)
+    )
+  )
+)
+
+(define-public (distribute-with-bonus (recipient principal))
+  (let 
+    (
+      (round (var-get current-round))
+      (pool-amount (var-get round-pool))
+      (penalties (var-get penalty-pool))
+      (member-data (unwrap! (map-get? members recipient) ERR_INVALID_RECIPIENT))
+      (total-members-count (var-get total-members))
+      (on-time-members (get count (get-on-time-contributors-count round)))
+      (bonus-per-member (if (> on-time-members u0) (/ penalties on-time-members) u0))
+      (recipient-penalty (get penalty-amount (default-to { penalty-amount: u0, contribution-block: u0 } 
+        (map-get? member-penalties { round: round, member: recipient }))))
+      (final-amount (if (is-eq recipient-penalty u0) 
+        (+ pool-amount bonus-per-member) 
+        pool-amount))
+    )
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_NOT_AUTHORIZED)
+    (asserts! (var-get rosca-active) ERR_ROSCA_NOT_ACTIVE)
+    (asserts! (get active member-data) ERR_INVALID_RECIPIENT)
+    (asserts! (not (get has-received member-data)) ERR_INVALID_RECIPIENT)
+    (try! (as-contract (stx-transfer? final-amount tx-sender recipient)))
+    (map-set members recipient 
+      (merge member-data { 
+        has-received: true, 
+        round-received: round 
+      })
+    )
+    (map-set round-recipients round recipient)
+    (var-set round-pool u0)
+    (var-set penalty-pool u0)
+    (var-set current-round (+ round u1))
+    (ok true)
+  )
+)
+
+(define-private (get-on-time-contributors-count (round uint))
+  (fold count-on-time-contributors (list 
+    u1 u2 u3 u4 u5 u6 u7 u8 u9 u10 
+    u11 u12 u13 u14 u15 u16 u17 u18 u19 u20
+  ) { round: round, count: u0 })
+)
+
+(define-private (count-on-time-contributors (member-id uint) (data { round: uint, count: uint }))
+  (let 
+    (
+      (member-principal (map-get? member-queue member-id))
+      (round (get round data))
+      (current-count (get count data))
+    )
+    (match member-principal
+      member 
+        (if (is-none (map-get? member-penalties { round: round, member: member }))
+          { round: round, count: (+ current-count u1) }
+          data
+        )
+      data
+    )
+  )
+)
+
+(define-read-only (get-penalty-info)
+  {
+    penalty-rate: (var-get penalty-rate),
+    round-deadline-blocks: (var-get round-deadline),
+    penalty-pool: (var-get penalty-pool)
+  }
+)
+
+(define-read-only (get-member-penalty (round uint) (member principal))
+  (map-get? member-penalties { round: round, member: member })
+)
+
+(define-read-only (get-round-deadline (round uint))
+  (map-get? round-deadlines round)
 )
