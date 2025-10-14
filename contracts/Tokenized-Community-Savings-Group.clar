@@ -589,3 +589,94 @@
 (define-read-only (get-round-deadline (round uint))
   (map-get? round-deadlines round)
 )
+
+(define-constant ERR_STREAK_NOT_FOUND (err u117))
+
+(define-map member-streaks principal
+  {
+    current-streak: uint,
+    longest-streak: uint,
+    last-contribution-block: uint,
+    total-streak-bonuses: uint
+  }
+)
+
+(define-constant STREAK_TIER_1 u3)
+(define-constant STREAK_TIER_2 u6)
+(define-constant STREAK_TIER_3 u10)
+(define-constant MULTIPLIER_BASE u100)
+(define-constant MULTIPLIER_TIER_1 u110)
+(define-constant MULTIPLIER_TIER_2 u125)
+(define-constant MULTIPLIER_TIER_3 u150)
+
+(define-private (calculate-streak-multiplier (streak uint))
+  (if (>= streak STREAK_TIER_3)
+    MULTIPLIER_TIER_3
+    (if (>= streak STREAK_TIER_2)
+      MULTIPLIER_TIER_2
+      (if (>= streak STREAK_TIER_1)
+        MULTIPLIER_TIER_1
+        MULTIPLIER_BASE
+      )
+    )
+  )
+)
+
+(define-public (contribute-with-streak-bonus)
+  (let
+    (
+      (member-data (unwrap! (map-get? members tx-sender) ERR_NOT_MEMBER))
+      (round (var-get current-round))
+      (amount (var-get contribution-amount))
+      (current-pool (var-get round-pool))
+      (streak-data (default-to
+        { current-streak: u0, longest-streak: u0, last-contribution-block: u0, total-streak-bonuses: u0 }
+        (map-get? member-streaks tx-sender)))
+      (new-streak (+ (get current-streak streak-data) u1))
+      (new-longest (if (> new-streak (get longest-streak streak-data)) new-streak (get longest-streak streak-data)))
+    )
+    (asserts! (var-get rosca-active) ERR_ROSCA_NOT_ACTIVE)
+    (asserts! (get active member-data) ERR_NOT_MEMBER)
+    (asserts! (> amount u0) ERR_INVALID_AMOUNT)
+    (asserts! (is-none (map-get? round-contributions { round: round, member: tx-sender })) ERR_ALREADY_CONTRIBUTED)
+    (try! (stx-transfer? amount tx-sender (as-contract tx-sender)))
+    (map-set round-contributions
+      { round: round, member: tx-sender }
+      { contributed: true, amount: amount }
+    )
+    (map-set members tx-sender
+      (merge member-data { total-contributed: (+ (get total-contributed member-data) amount) })
+    )
+    (map-set member-streaks tx-sender
+      {
+        current-streak: new-streak,
+        longest-streak: new-longest,
+        last-contribution-block: stacks-block-height,
+        total-streak-bonuses: (get total-streak-bonuses streak-data)
+      }
+    )
+    (var-set round-pool (+ current-pool amount))
+    (ok true)
+  )
+)
+
+(define-read-only (get-member-streak (member principal))
+  (map-get? member-streaks member)
+)
+
+(define-read-only (get-streak-bonus-preview (member principal))
+  (let
+    (
+      (streak-data (map-get? member-streaks member))
+    )
+    (match streak-data
+      data
+        (ok {
+          current-streak: (get current-streak data),
+          multiplier: (calculate-streak-multiplier (get current-streak data)),
+          bonus-percentage: (- (calculate-streak-multiplier (get current-streak data)) MULTIPLIER_BASE)
+        })
+      ERR_STREAK_NOT_FOUND
+    )
+  )
+)
