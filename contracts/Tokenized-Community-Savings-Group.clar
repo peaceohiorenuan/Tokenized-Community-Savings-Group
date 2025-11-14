@@ -19,6 +19,10 @@
 (define-constant ERR_PENALTY_ALREADY_SET (err u115))
 (define-constant ERR_INVALID_PENALTY_RATE (err u116))
 
+(define-constant ERR_INSTALLMENT_OVERPAY (err u118))
+(define-constant ERR_INSTALLMENT_UNDERPAY (err u119))
+(define-constant MAX_INSTALLMENTS u10)
+
 (define-data-var penalty-rate uint u10)
 (define-data-var round-deadline uint u0)
 (define-data-var penalty-pool uint u0)
@@ -677,6 +681,89 @@
           bonus-percentage: (- (calculate-streak-multiplier (get current-streak data)) MULTIPLIER_BASE)
         })
       ERR_STREAK_NOT_FOUND
+    )
+  )
+)
+
+(define-map member-installments
+  { round: uint, member: principal }
+  { 
+    total-paid: uint,
+    payment-count: uint,
+    fully-paid: bool,
+    first-payment-block: uint,
+    last-payment-block: uint
+  }
+)
+
+(define-public (contribute-installment (installment-amount uint))
+  (let
+    (
+      (member-data (unwrap! (map-get? members tx-sender) ERR_NOT_MEMBER))
+      (round (var-get current-round))
+      (required-amount (var-get contribution-amount))
+      (current-pool (var-get round-pool))
+      (installment-data (default-to
+        { total-paid: u0, payment-count: u0, fully-paid: false, first-payment-block: u0, last-payment-block: u0 }
+        (map-get? member-installments { round: round, member: tx-sender })))
+      (new-total (+ (get total-paid installment-data) installment-amount))
+      (new-payment-count (+ (get payment-count installment-data) u1))
+    )
+    (asserts! (var-get rosca-active) ERR_ROSCA_NOT_ACTIVE)
+    (asserts! (get active member-data) ERR_NOT_MEMBER)
+    (asserts! (> installment-amount u0) ERR_INVALID_AMOUNT)
+    (asserts! (<= new-total required-amount) ERR_INSTALLMENT_OVERPAY)
+    (asserts! (<= new-payment-count MAX_INSTALLMENTS) ERR_INSTALLMENT_OVERPAY)
+    (asserts! (not (get fully-paid installment-data)) ERR_ALREADY_CONTRIBUTED)
+    (try! (stx-transfer? installment-amount tx-sender (as-contract tx-sender)))
+    (let
+      (
+        (is-complete (is-eq new-total required-amount))
+        (first-block (if (is-eq (get first-payment-block installment-data) u0)
+          stacks-block-height
+          (get first-payment-block installment-data)))
+      )
+      (map-set member-installments
+        { round: round, member: tx-sender }
+        {
+          total-paid: new-total,
+          payment-count: new-payment-count,
+          fully-paid: is-complete,
+          first-payment-block: first-block,
+          last-payment-block: stacks-block-height
+        }
+      )
+      (if is-complete
+        (begin
+          (map-set round-contributions
+            { round: round, member: tx-sender }
+            { contributed: true, amount: required-amount }
+          )
+          (map-set members tx-sender
+            (merge member-data { total-contributed: (+ (get total-contributed member-data) required-amount) })
+          )
+        )
+        true
+      )
+      (var-set round-pool (+ current-pool installment-amount))
+      (ok is-complete)
+    )
+  )
+)
+
+(define-read-only (get-installment-progress (round uint) (member principal))
+  (map-get? member-installments { round: round, member: member })
+)
+
+(define-read-only (get-remaining-balance (round uint) (member principal))
+  (let
+    (
+      (required (var-get contribution-amount))
+      (installment-data (map-get? member-installments { round: round, member: member }))
+    )
+    (match installment-data
+      data (ok (- required (get total-paid data)))
+      (ok required)
     )
   )
 )
